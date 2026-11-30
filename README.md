@@ -252,11 +252,11 @@ uv run ruff format
 uv run ruff check src tests
 uv run pytest
 
-# Optional detector tests; the synthetic ONNX graph test also needs the onnx package
-uv run --extra detector-onnx --with onnx pytest tests/test_crop_yolo.py
+# Optional detector tests; the CI group includes the ONNX graph builder
+uv run --locked --extra detector-onnx --group ci pytest tests/test_crop_yolo.py
 
-# Caption workflow tests use fakes and only need the small TOML writer, not a model
-uv run --with tomli-w pytest tests/test_caption_images.py
+# Caption workflow tests use fakes and the TOML writer in the CI group, not a model
+uv run --locked --group ci pytest tests/test_caption_images.py
 ```
 
 Unit tests use injected detectors and fake caption models, not downloaded checkpoints.

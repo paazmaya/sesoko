@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Never
 
 import pytest
@@ -59,6 +60,22 @@ class TestYOLOCropperInit:
         assert cropper.crop_focus == "dog"
         assert cropper.resolution == 256
 
+    @pytest.mark.parametrize(
+        ("kwargs", "message"),
+        [
+            ({"resolution": 0}, "dimensions"),
+            ({"confidence": -0.1}, "Confidence"),
+            ({"margin": float("inf")}, "margin"),
+            ({"backend": "unknown"}, "Detector"),
+            ({"backend": "deim", "crop_focus": "dog"}, "person only"),
+            ({"output_format": "gif"}, "format"),
+            ({"quality": 101}, "quality"),
+        ],
+    )
+    def test_invalid_configuration(self, kwargs: dict[str, Any], message: str):
+        with pytest.raises(ValueError, match=message):
+            YOLOCropper(**kwargs)
+
 
 class TestYOLOCropperAvailableClasses:
     """Tests for available classes method and YOLODetector adapter."""
@@ -106,6 +123,16 @@ class TestYOLOCropperAvailableClasses:
         assert detector.get_available_classes() == ["person", "bicycle"]
         detections = detector.detect(Image.new("RGB", (200, 300)))
         assert detections == [Detection((10.5, 20.0, 110.5, 220.0), 0.875, "person")]
+
+    def test_yolo_import_error_is_actionable(self, monkeypatch: pytest.MonkeyPatch):
+        from lib.person_detection import YOLODetector
+
+        monkeypatch.setattr(
+            "lib.person_detection.importlib.import_module",
+            lambda _name: (_ for _ in ()).throw(ImportError("missing")),
+        )
+        with pytest.raises(RuntimeError, match="detector-yolo"):
+            YOLODetector()
 
 
 class TestYOLOCropperProcessImage:
@@ -310,6 +337,22 @@ class TestPersonSelection:
         with pytest.raises(ValueError, match="requires --model"):
             cropper.process_image(image)
 
+        class NamedDetector:
+            model = "loaded"
+
+            def detect(self, _image: Image.Image) -> list[Detection]:
+                return []
+
+            def get_available_classes(self) -> list[str]:
+                return ["person"]
+
+        assert YOLOCropper(detector=NamedDetector()).model == "loaded"
+
+    def test_internal_selection_helpers_handle_absent_focus(self):
+        cropper = YOLOCropper()
+        assert cropper._select_target(Image.new("RGB", (10, 10))) is None
+        assert cropper._content_aware_crop(Image.new("RGB", (10, 10))) is None
+
 
 class TestDEIMDetector:
     def test_preprocessing_and_original_coordinate_mapping(self):
@@ -398,6 +441,87 @@ class TestDEIMDetector:
         session = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="wrong")])
         with pytest.raises(ValueError, match="deployment inputs"):
             DEIMDetector("unused.onnx", session=session)
+
+    @pytest.mark.parametrize(
+        ("images", "outputs", "message"),
+        [
+            (
+                [
+                    SimpleNamespace(name="images", shape=[1, 3, 0, 0], type="tensor(float)"),
+                    SimpleNamespace(name="orig_target_sizes", type="tensor(int64)"),
+                ],
+                [],
+                "fixed square",
+            ),
+            (
+                [
+                    SimpleNamespace(name="images", shape=[1, 3, 100, 100], type="tensor(double)"),
+                    SimpleNamespace(name="orig_target_sizes", type="tensor(int64)"),
+                ],
+                [],
+                "FP32",
+            ),
+            (
+                [
+                    SimpleNamespace(name="images", shape=[1, 3, 100, 100], type="tensor(float)"),
+                    SimpleNamespace(name="orig_target_sizes", type="tensor(int32)"),
+                ],
+                [],
+                "int64",
+            ),
+            (
+                [
+                    SimpleNamespace(name="images", shape=[1, 3, 100, 100], type="tensor(float)"),
+                    SimpleNamespace(name="orig_target_sizes", type="tensor(int64)"),
+                ],
+                [SimpleNamespace(name="other")],
+                "deployment outputs",
+            ),
+        ],
+    )
+    def test_model_io_contract_errors(
+        self, images: list[SimpleNamespace], outputs: list[SimpleNamespace], message: str
+    ):
+        pytest.importorskip("numpy")
+        from lib.person_detection import DEIMDetector
+
+        session = SimpleNamespace(
+            get_inputs=lambda: images,
+            get_outputs=lambda: outputs,
+        )
+        with pytest.raises(ValueError, match=message):
+            DEIMDetector("unused.onnx", session=session)
+
+    def test_optional_runtime_errors_and_classes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        import builtins
+
+        from lib.person_detection import DEIMDetector
+
+        real_import = builtins.__import__
+
+        def without_numpy(name: str, *args: object, **kwargs: object) -> object:
+            if name == "numpy":
+                raise ImportError("missing")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", without_numpy)
+        with pytest.raises(RuntimeError, match="detector-onnx"):
+            DEIMDetector(tmp_path / "model.onnx")
+        monkeypatch.setattr(builtins, "__import__", real_import)
+
+        path = tmp_path / "model.onnx"
+        path.write_bytes(b"onnx")
+        monkeypatch.setattr(
+            "lib.person_detection.importlib.import_module",
+            lambda _name: (_ for _ in ()).throw(ImportError("missing")),
+        )
+        with pytest.raises(RuntimeError, match="detector-onnx"):
+            DEIMDetector(path)
+
+        detector = object.__new__(DEIMDetector)
+        assert detector.get_available_classes() == ["person"]
 
     def test_missing_model_is_not_downloaded(self, tmp_path: Path):
         pytest.importorskip("numpy")
@@ -526,3 +650,113 @@ def test_crop_cli_list_classes_and_stats_protection(tmp_path: Path):
     assert fallback_result.exit_code == 0, fallback_result.output
     saved_stats = json.loads(stats_file.read_text(encoding="utf-8"))
     assert saved_stats["processed"] == [str(existing_image.resolve())]
+
+
+def test_process_folder_records_skips_failures_and_cli_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from click.testing import CliRunner
+
+    from crop_yolo import main
+
+    input_path = tmp_path / "input"
+    input_path.mkdir()
+    image_path = input_path / "broken.jpg"
+    image_path.write_bytes(b"not an image")
+    cropper = YOLOCropper()
+    stats = cropper.process_folder(input_path, tmp_path / "output")
+    assert stats["failed"] == [str(image_path.resolve())]
+
+    cropper = YOLOCropper(crop_focus="person", detector=FakeDetector())
+    valid_path = input_path / "valid.png"
+    Image.new("RGB", (10, 10)).save(valid_path)
+    stats = cropper.process_folder(input_path, tmp_path / "skip-output")
+    assert str(valid_path.resolve()) in stats["skipped"]
+
+    monkeypatch.setattr(
+        "crop_yolo.YOLOCropper",
+        lambda **_kwargs: (_ for _ in ()).throw(ValueError("bad config")),
+    )
+    result = CliRunner().invoke(main, [])
+    assert result.exit_code != 0 and "bad config" in result.output
+
+    class BrokenCropper:
+        output_size = (1, 1)
+        output_format = "jpeg"
+        quality = 85
+
+        def process_folder(self, *_args: object) -> Never:
+            raise RuntimeError("processing failed")
+
+    monkeypatch.setattr("crop_yolo.YOLOCropper", lambda **_kwargs: BrokenCropper())
+    result = CliRunner().invoke(
+        main, ["--input-dir", str(input_path), "--output-dir", str(tmp_path / "out")]
+    )
+    assert result.exit_code != 0 and "processing failed" in result.output
+
+
+def test_crop_cli_reports_missing_directories_and_failed_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from click.testing import CliRunner
+
+    from crop_yolo import main
+
+    runner = CliRunner()
+    result = runner.invoke(main, [])
+    assert result.exit_code != 0 and "required" in result.output
+
+    class FailedCropper:
+        output_size = (1, 1)
+        output_format = "jpeg"
+        quality = 85
+
+        def process_folder(self, *_args: object) -> dict[str, list[str]]:
+            return {"processed": [], "skipped": [], "failed": ["image"]}
+
+    monkeypatch.setattr("crop_yolo.YOLOCropper", lambda **_kwargs: FailedCropper())
+    input_path = tmp_path / "input"
+    input_path.mkdir()
+    result = runner.invoke(
+        main, ["--input-dir", str(input_path), "--output-dir", str(tmp_path / "output")]
+    )
+    assert result.exit_code != 0 and "Failed to process 1 image" in result.output
+
+
+def test_crop_cli_list_class_and_deim_initialization_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from click.testing import CliRunner
+
+    from crop_yolo import main
+
+    class NoClasses:
+        def get_available_classes(self) -> list[str]:
+            raise RuntimeError("detector unavailable")
+
+    monkeypatch.setattr("crop_yolo.YOLOCropper", lambda **_kwargs: NoClasses())
+    result = CliRunner().invoke(main, ["--list-classes"])
+    assert result.exit_code != 0 and "detector unavailable" in result.output
+
+    monkeypatch.setattr(
+        "crop_yolo.DEIMDetector", lambda _path: SimpleNamespace(model="deim")
+    )
+    cropper = YOLOCropper(crop_focus="person", backend="deim", model_path=str(tmp_path / "x"))
+    assert cropper._get_detector().model == "deim"
+
+
+def test_optional_heif_import_fallback(monkeypatch: pytest.MonkeyPatch):
+    import builtins
+    import runpy
+
+    import lib.image_utils as image_utils
+
+    real_import = builtins.__import__
+
+    def without_heif(name: str, *args: object, **kwargs: object) -> object:
+        if name == "pillow_heif":
+            raise ImportError("missing")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_heif)
+    runpy.run_path(Path(image_utils.__file__), run_name="image_utils_without_heif")

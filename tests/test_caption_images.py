@@ -1,6 +1,8 @@
 """Caption workflow tests without loading ML runtimes or weights."""
 
 import json
+import builtins
+import runpy
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -352,3 +354,301 @@ def test_model_fingerprint_includes_weights_and_tokenizer_files(tmp_path: Path):
     (tmp_path / "ignored.tmp").write_bytes(b"skip")
     names = [entry[0] for entry in caption_images.model_fingerprint(tmp_path)]
     assert names == ["config.json", "pytorch_model.bin", "tokenizer.model"]
+
+
+def test_optional_dependency_and_backend_selection_errors(monkeypatch: pytest.MonkeyPatch):
+    real_import = caption_images.importlib.import_module
+
+    def fail_import(name: str) -> object:
+        if name == "missing_runtime":
+            raise ImportError("not installed")
+        return real_import(name)
+
+    monkeypatch.setattr(caption_images.importlib, "import_module", fail_import)
+    with pytest.raises(RuntimeError, match="caption-mlx"):
+        caption_images.load_optional_module("missing_runtime", "caption-mlx")
+
+    monkeypatch.setattr(caption_images.sys, "platform", "darwin")
+    monkeypatch.setattr(caption_images.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(caption_images.importlib.util, "find_spec", lambda _name: object())
+    assert caption_images.resolve_backend("auto", "qwen3vl") == "mlx"
+    assert caption_images.resolve_backend("auto", "blip") == "transformers"
+    assert caption_images.resolve_backend("transformers", "qwen3vl") == "transformers"
+    assert caption_images.resolve_backend("auto", "qwen3vl", "cpu") == "transformers"
+
+
+def test_pixel_budget_ignores_unsupported_processors():
+    caption_images.configure_pixel_budget(SimpleNamespace(), 100)
+    processor = SimpleNamespace(image_processor=SimpleNamespace(max_pixels=200))
+    caption_images.configure_pixel_budget(processor, 100)
+    assert processor.image_processor.min_pixels == 100
+
+
+def test_mlx_loader_rejects_unsupported_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(caption_images.sys, "platform", "linux")
+    monkeypatch.setattr(caption_images.platform, "machine", lambda: "x86_64")
+    with pytest.raises(ValueError, match="Apple Silicon"):
+        caption_images.load_model_and_processor(
+            backend="mlx", model_path=str(tmp_path)
+        )
+
+    monkeypatch.setattr(caption_images.sys, "platform", "darwin")
+    monkeypatch.setattr(caption_images.platform, "machine", lambda: "arm64")
+    with pytest.raises(ValueError, match="omit --quantize"):
+        caption_images.load_model_and_processor(
+            backend="mlx", device="cpu", model_path=str(tmp_path)
+        )
+
+
+def test_torch_dtype_and_quantization_validation(monkeypatch: pytest.MonkeyPatch):
+    torch = SimpleNamespace(
+        bfloat16="bf16",
+        float16="f16",
+        float32="f32",
+        cuda=SimpleNamespace(is_bf16_supported=lambda: True),
+    )
+    assert caption_images.torch_dtype(torch, "cuda") == "bf16"
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
+    assert caption_images.torch_dtype(torch, "cuda") == "f16"
+    assert caption_images.torch_dtype(torch, "mps") == "f16"
+    assert caption_images.torch_dtype(torch, "cpu") == "f32"
+    assert caption_images.quantization_options("qwen3vl", "cpu", "none", "f32") == {}
+
+    monkeypatch.setattr(caption_images.importlib.util, "find_spec", lambda _name: None)
+    with pytest.raises(RuntimeError, match="Quantization requires"):
+        caption_images.quantization_options("qwen3vl", "cuda", "int4", "f16")
+
+
+def test_transformers_loader_rejects_quantized_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "config.json").write_text('{"quantization": {"bits": 4}}')
+    monkeypatch.setattr(
+        caption_images,
+        "load_optional_module",
+        lambda *_args: SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: False),
+            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+        ),
+    )
+    with pytest.raises(ValueError, match="MLX quantized weights"):
+        caption_images._load_transformers("qwen3vl", tmp_path, "cpu", "none", 1024)
+
+
+def test_quantization_options_build_bnb_configuration(monkeypatch: pytest.MonkeyPatch):
+    config: dict[str, object] = {}
+
+    class BitsAndBytesConfig:
+        def __init__(self, **kwargs: object) -> None:
+            config.update(kwargs)
+
+    monkeypatch.setattr(caption_images.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(
+        caption_images,
+        "load_optional_module",
+        lambda *_args: SimpleNamespace(BitsAndBytesConfig=BitsAndBytesConfig),
+    )
+    result = caption_images.quantization_options("qwen3vl", "cuda", "int4", "bf16")
+    assert result["device_map"] == {"": "cuda"}
+    assert config == {
+        "load_in_4bit": True,
+        "load_in_8bit": False,
+        "bnb_4bit_compute_dtype": "bf16",
+        "bnb_4bit_use_double_quant": True,
+        "bnb_4bit_quant_type": "nf4",
+    }
+
+
+def test_model_and_sidecar_paths():
+    assert caption_images.resolve_model_path("qwen3vl", "mlx", None).name in {
+        "Qwen3-VL-2B-Instruct-4bit",
+        "Qwen3-VL-2B-Instruct",
+    }
+    image = Path("/images/nested/photo.jpg")
+    assert caption_images.sidecar_path_for(image, Path("/images"), no_sidecar=True) is None
+    assert caption_images.sidecar_path_for(
+        image, Path("/images"), sidecar_dir="/captions"
+    ) == Path("/captions/nested/photo.jpg.txt")
+
+
+def _caption_cli_base(folder: Path, output: Path) -> list[str]:
+    return [str(folder), "-o", str(output), "--backend", "transformers"]
+
+
+def test_caption_cli_rejects_invalid_inputs_and_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    runner = CliRunner()
+    folder = tmp_path / "images"
+    folder.mkdir()
+    output = tmp_path / "captions.toml"
+    base = _caption_cli_base(folder, output)
+
+    assert runner.invoke(caption_images.main, [str(folder), "-o", str(output), "--image-size", "1"]).exit_code == 2
+    assert runner.invoke(caption_images.main, base).exit_code != 0
+    Image.new("RGB", (10, 10)).save(folder / "photo.png")
+
+    output.write_text("not = [valid")
+    result = runner.invoke(caption_images.main, base)
+    assert result.exit_code != 0 and "Cannot read existing captions" in result.output
+
+    monkeypatch.setattr(caption_images, "load_model_and_processor", lambda *_a, **_k: (object(), object(), "cpu"))
+    monkeypatch.setattr(caption_images, "generate_caption", lambda *_a, **_k: "caption")
+    output.write_text(f'"{folder.resolve().as_posix()}" = 3\n')
+    result = CliRunner().invoke(caption_images.main, base)
+    assert result.exit_code != 0 and "must be a TOML table" in result.output
+
+
+def test_caption_cli_reports_model_and_processing_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    folder = tmp_path / "images"
+    folder.mkdir()
+    Image.new("RGB", (10, 10)).save(folder / "photo.png")
+    output = tmp_path / "captions.txt"
+    base = _caption_cli_base(folder, output)
+    runner = CliRunner()
+
+    def model_failure(*_args: object, **_kwargs: object) -> Never:
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(caption_images, "load_model_and_processor", model_failure)
+    result = runner.invoke(caption_images.main, base)
+    assert result.exit_code != 0 and "model unavailable" in result.output
+
+    monkeypatch.setattr(
+        caption_images,
+        "load_model_and_processor",
+        lambda *_a, **_k: (object(), object(), "cpu"),
+    )
+    monkeypatch.setattr(caption_images, "generate_caption", lambda *_a, **_k: " ")
+    result = runner.invoke(caption_images.main, base + ["--sidecar-dir", str(tmp_path / "sidecars")])
+    assert result.exit_code != 0
+    assert "empty caption" in result.output
+
+
+def test_caption_cli_permission_failure_stops_processing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    folder = tmp_path / "images"
+    folder.mkdir()
+    image = folder / "photo.png"
+    Image.new("RGB", (10, 10)).save(image)
+    output = tmp_path / "captions.toml"
+    monkeypatch.setattr(
+        caption_images,
+        "load_model_and_processor",
+        lambda *_a, **_k: (object(), object(), "cpu"),
+    )
+    monkeypatch.setattr(caption_images, "generate_caption", lambda *_a, **_k: "caption")
+    real_write = caption_images.atomic_write
+
+    def write(path: Path, content: bytes) -> None:
+        if path.suffix == ".txt":
+            raise PermissionError("read only")
+        real_write(path, content)
+
+    monkeypatch.setattr(caption_images, "atomic_write", write)
+    result = CliRunner().invoke(
+        caption_images.main,
+        _caption_cli_base(folder, output) + ["--sidecar-dir", str(tmp_path / "sidecars")],
+    )
+    assert result.exit_code == 1
+    assert "Permission denied" in result.output
+
+
+def test_optional_caption_dependency_import_fallback(monkeypatch: pytest.MonkeyPatch):
+    real_import = builtins.__import__
+
+    def without_tomli_w(name: str, *args: object, **kwargs: object) -> object:
+        if name == "tomli_w":
+            raise ImportError("missing")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_tomli_w)
+    namespace = runpy.run_path(
+        Path(caption_images.__file__), run_name="caption_images_without_optional_dependency"
+    )
+    assert namespace["tomli_w"] is None
+
+
+def test_device_validation_and_blip_loader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    torch = SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False, is_bf16_supported=lambda: True),
+        backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False)),
+        float32="f32",
+    )
+    with pytest.raises(ValueError, match="CUDA requested"):
+        caption_images.select_torch_device(torch, "cuda")
+    with pytest.raises(ValueError, match="MPS requested"):
+        caption_images.select_torch_device(torch, "mps")
+
+    (tmp_path / "config.json").write_text("{}")
+    model = SimpleNamespace(to=lambda _device: model, eval=lambda: None)
+    runtime = SimpleNamespace(
+        BlipForConditionalGeneration=SimpleNamespace(
+            from_pretrained=lambda *_args, **_kwargs: model
+        ),
+        AutoProcessor=SimpleNamespace(from_pretrained=lambda *_args, **_kwargs: object()),
+    )
+    monkeypatch.setattr(
+        caption_images,
+        "load_optional_module",
+        lambda name, _extra: torch if name == "torch" else runtime,
+    )
+    loaded_model, _processor, device = caption_images._load_transformers(
+        "blip", tmp_path, "cpu", "none", 1024
+    )
+    assert loaded_model is model
+    assert device == "cpu"
+
+
+def test_caption_cli_basic_validation_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    runner = CliRunner()
+    folder = tmp_path / "images"
+    folder.mkdir()
+    Image.new("RGB", (10, 10)).save(folder / "photo.png")
+    output = tmp_path / "captions.toml"
+    base = _caption_cli_base(folder, output)
+
+    assert runner.invoke(caption_images.main, base + ["--max-pixels", "10"]).exit_code == 2
+    result = runner.invoke(
+        caption_images.main, [str(tmp_path / "missing"), "-o", str(output)]
+    )
+    assert result.exit_code != 0 and "valid directory" in result.output
+    monkeypatch.setattr(caption_images, "tomli_w", None)
+    result = runner.invoke(caption_images.main, base)
+    assert result.exit_code == 2 and "TOML output requires" in result.output
+
+
+def test_sidecar_permission_message_without_custom_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    folder = tmp_path / "images"
+    folder.mkdir()
+    Image.new("RGB", (10, 10)).save(folder / "photo.png")
+    monkeypatch.setattr(
+        caption_images,
+        "load_model_and_processor",
+        lambda *_a, **_k: (object(), object(), "cpu"),
+    )
+    monkeypatch.setattr(caption_images, "generate_caption", lambda *_a, **_k: "caption")
+    real_write = caption_images.atomic_write
+
+    def fail_sidecar(path: Path, content: bytes) -> None:
+        if path.suffix == ".txt":
+            raise PermissionError("read only")
+        real_write(path, content)
+
+    monkeypatch.setattr(caption_images, "atomic_write", fail_sidecar)
+    result = CliRunner().invoke(
+        caption_images.main, _caption_cli_base(folder, tmp_path / "captions.toml")
+    )
+    assert result.exit_code == 1
+    assert "Or use --sidecar-dir" in result.output

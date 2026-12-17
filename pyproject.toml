@@ -54,7 +54,17 @@ packages = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
-addopts = "--verbose --cov=src --cov-report=term-missing --cov-report=html"
+addopts = [
+  "--verbose",
+  "--cov=src",
+  "--cov-report=term-missing",
+  "--cov-report=xml",
+  "--cov-fail-under=99",
+]
+
+[tool.coverage.report]
+fail_under = 99
+show_missing = true
 
 [dependency-groups]
 ci = [
